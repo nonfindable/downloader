@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 
+	"telegram_bot_downloader/internal/dlerr"
 	"telegram_bot_downloader/internal/execx"
 	"telegram_bot_downloader/internal/model"
 )
@@ -47,7 +48,7 @@ func (d YtDlpDetector) Detect(ctx context.Context, url string) (*MediaInfo, erro
 		case strings.Contains(msg, "not found") || strings.Contains(msg, "404"):
 			return nil, ErrNotFound
 		default:
-			return nil, err
+			return nil, dlerr.Wrap(err, res.Output)
 		}
 	}
 

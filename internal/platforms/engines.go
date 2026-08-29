@@ -11,7 +11,9 @@ import (
 	"strings"
 	"time"
 
+	"telegram_bot_downloader/internal/dlerr"
 	"telegram_bot_downloader/internal/execx"
+	"telegram_bot_downloader/internal/logx"
 	"telegram_bot_downloader/internal/model"
 )
 
@@ -33,6 +35,13 @@ type YtDlpEngine struct {
 	// User-Agent is still sent as a weaker fallback). Detected at startup via
 	// detectImpersonateTarget so it self-disables when curl_cffi isn't installed.
 	Impersonate string
+
+	// PotBaseURL pins the bgutil PO-token provider server for YouTube requests
+	// (--extractor-args youtubepot-bgutilhttp:base_url=...). The plugin would
+	// auto-discover localhost:4416 anyway; pinning makes POT_PROVIDER_URL work
+	// for video downloads too and keeps the address in one place. YouTube-only:
+	// never applied to other platforms' extractors.
+	PotBaseURL string
 }
 
 // browserUA is a normal desktop Chrome User-Agent. Sent on every yt-dlp request
@@ -58,6 +67,7 @@ func (e YtDlpEngine) Download(ctx context.Context, url string, jobDir string, op
 
 	ul := strings.ToLower(url)
 	isFB := strings.Contains(ul, "facebook.com") || strings.Contains(ul, "fb.watch")
+	isYT := strings.Contains(ul, "youtube.com") || strings.Contains(ul, "youtu.be")
 
 	args := []string{
 		// No --quiet: keep stderr in logs when a run fails (Render/Docker).
@@ -132,6 +142,88 @@ func (e YtDlpEngine) Download(ctx context.Context, url string, jobDir string, op
 		maxH = "1080"
 	}
 
+	// YouTube: served as AV1/VP9 by default, which Telegram can't play inline.
+	// Force H.264 (avc1) video + AAC (mp4a) audio, merge to mp4, and normalize with
+	// faststart + yuv420p so the result plays on every client. Access from a flagged
+	// datacenter IP is handled by the bundled bgutil PO-token provider (yt-dlp plugin
+	// auto-discovers it on localhost:4416); --impersonate is an extra signal.
+	// --no-playlist stops a "watch?v=…&list=…" URL from pulling the whole playlist,
+	// and --max-filesize (set via opts) keeps the result under Telegram's 50MB limit.
+	if isYT {
+		ytFormat := fmt.Sprintf(
+			"bestvideo[vcodec^=avc1][height<=%s]+bestaudio[acodec^=mp4a]/"+
+				"bestvideo[vcodec^=avc1][height<=%s]+bestaudio/"+
+				"best[vcodec^=avc1][ext=mp4][height<=%s]/"+
+				"best[ext=mp4][height<=%s]/best[height<=%s]",
+			maxH, maxH, maxH, maxH, maxH)
+
+		var potArgs []string
+		if base := strings.TrimSpace(e.PotBaseURL); base != "" {
+			potArgs = []string{"--extractor-args", "youtubepot-bgutilhttp:base_url=" + base}
+		}
+
+		// Anonymous player-client fallback chain (YouTube ONLY — these extractor
+		// args are never applied to other platforms):
+		//   1. default — yt-dlp's curated client set (visionos+web as of
+		//      2026.08.19); the web client's GVS PO token is minted by the bgutil
+		//      provider. Self-updates with future yt-dlp upgrades.
+		//   2. mweb — the wiki-recommended cookie-free client when a PO-token
+		//      provider is present (mweb requires a GVS PO token; bgutil supplies it).
+		//   3. tv,web_embedded — clients that need no PO token at all: the safety
+		//      net when token minting itself is down.
+		// No cookie fallback, by design: public media only.
+		passes := []struct{ label, clients string }{
+			{"default", ""},
+			{"mweb", "mweb"},
+			{"tv+web_embedded", "tv,web_embedded"},
+		}
+		var lastErr error
+		for i, pass := range passes {
+			ytArgs := append([]string{}, args...)
+			ytArgs = append(ytArgs, impersonateArgs...)
+			ytArgs = append(ytArgs, potArgs...)
+			if pass.clients != "" {
+				ytArgs = append(ytArgs, "--extractor-args", "youtube:player_client="+pass.clients)
+			}
+			ytArgs = append(ytArgs,
+				"--no-playlist",
+				"-f", ytFormat,
+				"--merge-output-format", "mp4",
+				"--postprocessor-args", "ffmpeg:-movflags +faststart -pix_fmt yuv420p",
+				"--print", "after_move:filepath",
+				"-o", out,
+				"--", url,
+			)
+			files, rawOut, err := runYtDlpAndCollectFiles(ctx, cmd, ytArgs, jobDir)
+			if err == nil && len(files) > 0 {
+				logx.Logf(ctx, "[yt] pass=%d/%d player_client=%s status=success", i+1, len(passes), pass.label)
+				return &model.DownloadResult{Files: files, Size: totalSize(files)}, nil
+			}
+			if err == nil {
+				// Ran clean but produced nothing: either every format was skipped
+				// by --max-filesize (too large for Telegram) or nothing matched.
+				if dlerr.Classify(nil, rawOut) == dlerr.CodeFileTooLarge {
+					lastErr = dlerr.New(dlerr.CodeFileTooLarge, fmt.Errorf("youtube media exceeds the Telegram upload limit"))
+				} else {
+					lastErr = dlerr.New(dlerr.CodeUnknown, fmt.Errorf("yt-dlp found no downloadable youtube media"))
+				}
+			} else {
+				lastErr = dlerr.Wrap(err, rawOut)
+			}
+			code := dlerr.CodeOf(lastErr)
+			logx.Logf(ctx, "[yt] pass=%d/%d player_client=%s status=fail code=%s", i+1, len(passes), pass.label, code)
+			// A different player client cannot fix these; stop the chain early.
+			switch code {
+			case dlerr.CodeFileTooLarge, dlerr.CodePrivateMedia, dlerr.CodeGeoRestricted, dlerr.CodeMediaUnavailable:
+				return nil, lastErr
+			}
+			if ctx.Err() != nil {
+				return nil, lastErr
+			}
+		}
+		return nil, lastErr
+	}
+
 	// Image / carousel posts (e.g. Instagram /p/): the video-only selectors below
 	// would skip non-video items, and carousels need every item. Do a permissive
 	// pass first that accepts photos and grabs all entries.
@@ -140,7 +232,7 @@ func (e YtDlpEngine) Download(ctx context.Context, url string, jobDir string, op
 		mediaArgs := append([]string{}, args...)
 		mediaArgs = append(mediaArgs, impersonateArgs...) // image posts are rarer; give them the anti-block muscle
 		mediaArgs = append(mediaArgs, "-f", "best", "--print", "after_move:filepath", "-o", out, "--", url)
-		files, err := runYtDlpAndCollectFiles(ctx, cmd, mediaArgs, jobDir)
+		files, _, err := runYtDlpAndCollectFiles(ctx, cmd, mediaArgs, jobDir)
 		if err == nil && len(files) > 0 {
 			return &model.DownloadResult{Files: files, Size: totalSize(files)}, nil
 		}
@@ -177,7 +269,7 @@ func (e YtDlpEngine) Download(ctx context.Context, url string, jobDir string, op
 		"--", url,
 	)
 
-	files, err := runYtDlpAndCollectFiles(ctx, cmd, fastArgs, jobDir)
+	files, _, err := runYtDlpAndCollectFiles(ctx, cmd, fastArgs, jobDir)
 	if err == nil && len(files) > 0 {
 		return &model.DownloadResult{Files: files, Size: totalSize(files)}, nil
 	}
@@ -210,7 +302,7 @@ func (e YtDlpEngine) Download(ctx context.Context, url string, jobDir string, op
 		"-o", out,
 		"--", url,
 	)
-	files, err = runYtDlpAndCollectFiles(ctx, cmd, qualityArgs, jobDir)
+	files, _, err = runYtDlpAndCollectFiles(ctx, cmd, qualityArgs, jobDir)
 	if err == nil && len(files) > 0 {
 		return &model.DownloadResult{Files: files, Size: totalSize(files)}, nil
 	}
@@ -231,7 +323,7 @@ func (e YtDlpEngine) Download(ctx context.Context, url string, jobDir string, op
 			"-o", out,
 			"--", url,
 		)
-		files, err2 := runYtDlpAndCollectFiles(ctx, cmd, compatArgs, jobDir)
+		files, _, err2 := runYtDlpAndCollectFiles(ctx, cmd, compatArgs, jobDir)
 		if err2 == nil && len(files) > 0 {
 			return &model.DownloadResult{Files: files, Size: totalSize(files)}, nil
 		}
@@ -424,6 +516,12 @@ func filePathWithinDir(file, dir string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// DetectImpersonateTarget reports the browser identity this yt-dlp can
+// impersonate via curl_cffi (e.g. "chrome"), or "" when impersonation is
+// unavailable. Exposed so other subsystems (e.g. the music/Shazam flow) can
+// share the same anti-block setting as the download engine.
+func DetectImpersonateTarget(cmd string) string { return detectImpersonateTarget(cmd) }
+
 // detectImpersonateTarget probes whether this yt-dlp can impersonate a browser
 // (needs curl_cffi). It returns the best available client name ("chrome", …) to
 // pass to --impersonate, or "" when impersonation is unavailable — so the engine
@@ -462,14 +560,18 @@ func detectImpersonateTarget(cmd string) string {
 	return ""
 }
 
-func runYtDlpAndCollectFiles(ctx context.Context, cmd string, args []string, jobDir string) ([]string, error) {
+// runYtDlpAndCollectFiles executes yt-dlp (argv-style, no shell — URLs are
+// passed as plain arguments after "--", so no injection is possible) and
+// returns the produced files plus the raw combined output for error
+// classification. The raw output is for server-side logs only.
+func runYtDlpAndCollectFiles(ctx context.Context, cmd string, args []string, jobDir string) ([]string, string, error) {
 	res, err := execx.Run(ctx, cmd, args...)
+	rawOut := strings.TrimSpace(res.Output)
 	if err != nil {
-		out := strings.TrimSpace(res.Output)
-		if out != "" {
-			return nil, fmt.Errorf("%w: %s", err, out)
+		if rawOut != "" {
+			return nil, rawOut, fmt.Errorf("%w: %s", err, rawOut)
 		}
-		return nil, err
+		return nil, rawOut, err
 	}
 	// With --print after_move:filepath, yt-dlp prints one path per line.
 	var files []string
@@ -487,13 +589,13 @@ func runYtDlpAndCollectFiles(ctx context.Context, cmd string, args []string, job
 	}
 	if len(files) > 0 {
 		sort.Strings(files)
-		return files, nil
+		return files, rawOut, nil
 	}
 	// Fallback: directory walk (covers cases where --print isn't emitted).
 	files = allFiles(jobDir)
 	if len(files) == 0 {
-		return nil, nil
+		return nil, rawOut, nil
 	}
-	return files, nil
+	return files, rawOut, nil
 }
 

@@ -38,6 +38,8 @@ func DefaultRegistry() Registry {
 		// media from a flagged datacenter IP without cookies. Auto-detected so it
 		// self-disables when curl_cffi isn't installed.
 		Impersonate: detectImpersonateTarget("yt-dlp"),
+		// bgutil PO-token provider address, used for YouTube requests only.
+		PotBaseURL: PotProviderURL(),
 	}
 	// INSTALOADER_PYTHON lets a deployment point at a specific Python that has
 	// instaloader installed (e.g. a local venv). Empty => the engine's built-in
@@ -48,11 +50,11 @@ func DefaultRegistry() Registry {
 		// Instagram: curl_cffi graphql extractor first (fast + works on datacenter
 		// IPs), then the pure-Go extractor, Instaloader, and yt-dlp as fallbacks.
 		Instagram: instagramStrategy{fast: FastInstagramEngine{}, native: NativeInstagramEngine{}, insta: ig, yt: yt},
-		// YouTube downloading is removed — it can't be fetched from a datacenter IP
-		// without a proxy/cookies, and no free workaround is reliable. main.go
-		// replies "not supported" for YouTube links; this no-engine strategy is a
-		// safety net for any YouTube URL form that slips past that check.
-		YouTube: noEngineStrategy{},
+		// YouTube: re-enabled via the bundled bgutil PO-token provider, which clears
+		// the "confirm you're not a bot" gate from a datacenter IP for free (no
+		// cookies/proxies). The engine's isYT branch forces a Telegram-playable
+		// H.264/AAC mp4 within the 50MB bot-upload limit.
+		YouTube: youtubeStrategy{yt: yt},
 		// gallery-dl is never used (it login-redirects on these platforms and was
 		// causing media download errors). Instaloader is Instagram-specific, so
 		// every other platform runs on yt-dlp alone — for both video and images.
@@ -64,6 +66,16 @@ func DefaultRegistry() Registry {
 	}
 }
 
+// PotProviderURL is the bgutil PO-token provider server address (env
+// POT_PROVIDER_URL, default the sidecar started by entrypoint.sh). Shared by
+// the YouTube download path, the music/Shazam flow, and the startup health check.
+func PotProviderURL() string {
+	if v := strings.TrimSpace(os.Getenv("POT_PROVIDER_URL")); v != "" {
+		return v
+	}
+	return "http://127.0.0.1:4416"
+}
+
 // maxHeight is the video height cap, overridable via MAX_HEIGHT. Default 1080:
 // 720 made horizontal videos look soft (especially on laptops). Vertical videos
 // fall through to full resolution either way. Set MAX_HEIGHT=720 to trade
@@ -73,6 +85,16 @@ func maxHeight() string {
 		return v
 	}
 	return "1080"
+}
+
+// youtubeMaxHeight caps YouTube video height (env YT_MAX_HEIGHT, default 720).
+// Lower it (e.g. 480) if too many videos exceed Telegram's 50MB upload limit;
+// raise it (1080) for quality if your videos are short enough to fit.
+func youtubeMaxHeight() string {
+	if v := strings.TrimSpace(os.Getenv("YT_MAX_HEIGHT")); v != "" {
+		return v
+	}
+	return "720"
 }
 
 func (r Registry) StrategyFor(info *model.MediaInfo, url string) Strategy {

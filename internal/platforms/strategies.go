@@ -25,6 +25,25 @@ func (s ytOnlyStrategy) OptionsMatrix(url string) []Options {
 	return defaultRetryOptions(url)
 }
 
+// youtubeStrategy re-enables YouTube video downloads. Access from a flagged
+// datacenter IP is handled by the bundled bgutil PO-token provider (see the
+// Dockerfile + entrypoint); the engine's isYT branch forces a Telegram-playable
+// H.264/AAC mp4. MaxFilesize keeps the result under Telegram's 50MB bot-upload
+// limit, and the height cap (YT_MAX_HEIGHT, default 720) helps it fit.
+type youtubeStrategy struct {
+	yt Engine
+}
+
+func (s youtubeStrategy) EnginesFor(_ *model.MediaInfo) []Engine {
+	return []Engine{s.yt}
+}
+
+func (s youtubeStrategy) OptionsMatrix(_ string) []Options {
+	return []Options{
+		{MaxHeight: youtubeMaxHeight(), MaxFilesize: "49M"},
+	}
+}
+
 type instagramStrategy struct {
 	fast   Engine // curl_cffi graphql extractor — fast AND works on datacenter IPs
 	native Engine // pure-Go graphql extractor — fast where TLS isn't fingerprinted

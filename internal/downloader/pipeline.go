@@ -11,18 +11,16 @@ import (
 	"time"
 
 	"telegram_bot_downloader/internal/cache"
+	"telegram_bot_downloader/internal/dlerr"
+	"telegram_bot_downloader/internal/logx"
 	"telegram_bot_downloader/internal/platforms"
 	"telegram_bot_downloader/internal/worker"
 )
 
-type jobLogCtxKey struct{}
-
-// ContextWithJobLogger attaches a per-request logger (avoids races when many chats download at once).
+// ContextWithJobLogger attaches a per-request logger (avoids races when many
+// chats download at once). Engines read it via the shared logx package.
 func ContextWithJobLogger(ctx context.Context, logf func(format string, args ...any)) context.Context {
-	if logf == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, jobLogCtxKey{}, logf)
+	return logx.With(ctx, logf)
 }
 
 type PipelineDownloader struct {
@@ -45,13 +43,7 @@ func (p *PipelineDownloader) logf(format string, args ...any) {
 }
 
 func (p *PipelineDownloader) logfCtx(ctx context.Context, format string, args ...any) {
-	if v := ctx.Value(jobLogCtxKey{}); v != nil {
-		if fn, ok := v.(func(format string, args ...any)); ok && fn != nil {
-			fn(format, args...)
-			return
-		}
-	}
-	p.logf(format, args...)
+	logx.Logf(ctx, format, args...)
 }
 
 func (p *PipelineDownloader) Detect(ctx context.Context, url string) (*MediaInfo, error) {
@@ -105,13 +97,16 @@ func (p *PipelineDownloader) DownloadWithInfo(ctx context.Context, url string, j
 	}
 
 	var lastErr error
+	attempts := 0
 	for _, engine := range engines {
 		for idx, opts := range optsMatrix {
 			engineName := engine.Name()
 			attemptLabel := idx + 1
+			attempts++
 
 			p.logfCtx(ctx, "[download] engine=%s retry=%d url=%s", engineName, attemptLabel, u)
 
+			attemptStart := time.Now()
 			res, err := engine.Download(ctx, u, jobDir, opts)
 			if err == nil && res != nil && len(res.Files) > 0 {
 				// Cache on success.
@@ -124,14 +119,17 @@ func (p *PipelineDownloader) DownloadWithInfo(ctx context.Context, url string, j
 					}
 				}
 
-				p.logfCtx(ctx, "[download] engine=%s status=success", engineName)
 				// Prefer cached files if present; otherwise return job dir output.
 				if p.Cache.Root != "" {
 					if files, ok := p.Cache.Has(cacheKey); ok {
+						p.logfCtx(ctx, "[download] engine=%s status=success attempts=%d duration=%s size_bytes=%d",
+							engineName, attempts, time.Since(attemptStart).Truncate(10*time.Millisecond), fileTotalSize(files))
 						return &DownloadResult{Files: files, Size: fileTotalSize(files)}, nil
 					}
 				}
 				files := allFilesInDir(jobDir)
+				p.logfCtx(ctx, "[download] engine=%s status=success attempts=%d duration=%s size_bytes=%d",
+					engineName, attempts, time.Since(attemptStart).Truncate(10*time.Millisecond), fileTotalSize(files))
 				return &DownloadResult{Files: files, Size: fileTotalSize(files)}, nil
 			}
 
@@ -139,7 +137,8 @@ func (p *PipelineDownloader) DownloadWithInfo(ctx context.Context, url string, j
 				err = fmt.Errorf("%s produced empty result", engineName)
 			}
 			lastErr = err
-			p.logfCtx(ctx, "[download] engine=%s status=fail err=%v", engineName, err)
+			p.logfCtx(ctx, "[download] engine=%s status=fail duration=%s code=%s err=%v",
+				engineName, time.Since(attemptStart).Truncate(10*time.Millisecond), dlerr.CodeOf(err), err)
 
 			// If the engine can't run in this environment, don't waste retries/options.
 			if errors.Is(err, platforms.ErrEngineUnavailable) {
@@ -151,6 +150,11 @@ func (p *PipelineDownloader) DownloadWithInfo(ctx context.Context, url string, j
 	if lastErr == nil {
 		lastErr = fmt.Errorf("download failed")
 	}
+	// Normalize the final failure so callers can branch on a stable code (the
+	// engines already classify YouTube errors; everything else is matched
+	// against the raw output embedded in the error text).
+	lastErr = dlerr.Wrap(lastErr, "")
+	p.logfCtx(ctx, "[download] status=fail attempts=%d code=%s", attempts, dlerr.CodeOf(lastErr))
 	return nil, lastErr
 }
 
