@@ -46,7 +46,6 @@ RUN apt-get update && \
         ca-certificates \
         curl \
         wget \
-        git \
         libatomic1 \
         libstdc++6 && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
@@ -62,12 +61,11 @@ RUN apt-get update && \
 # short audio snippet with ffmpeg (installed above) and calls this venv's Python
 # to identify the track. It's an unofficial Shazam client — no API key needed.
 #
-# instaloader is pinned to the hyperplural fork (PR #2706, commit b1d2333): around
-# June 2026 Instagram deprecated the GraphQL doc_id the released instaloader (<=4.15.2)
-# used, so anonymous photo/carousel fetches started 403-ing ("Fetching Post metadata
-# failed"). The fork switches to the new PolarisPostRootQuery endpoint + CSRF token,
-# restoring anonymous IG image downloads. Revert to plain "instaloader" once upstream
-# merges & releases the fix. (git is already installed above for the git+ install.)
+# instaloader is pinned to 4.15.3 (PyPI): upstream merged & released the
+# PolarisPostRootQuery fix (PR #2706) on 2026-07-26, so the previously-pinned
+# hyperplural fork — since DELETED from GitHub, which broke this build — is no
+# longer needed. 4.15.2 and older 403 on anonymous photo/carousel fetches
+# ("Fetching Post metadata failed"); keep >=4.15.3 when bumping.
 # bgutil-ytdlp-pot-provider is the yt-dlp PLUGIN side of the PO-token flow: it
 # makes yt-dlp fetch a token from the provider server (STAGE 2, started by
 # entrypoint.sh) to clear YouTube's bot-check. Installed into the same venv as
@@ -82,7 +80,7 @@ RUN python3 -m venv /opt/yt && \
         "yt-dlp==2026.08.19" \
         "bgutil-ytdlp-pot-provider==1.3.2" \
         curl_cffi shazamio \
-        "git+https://github.com/hyperplural/instaloader.git@b1d233362e335cbbccba5c5e4b614a1032764118" && \
+        "instaloader==4.15.3" && \
     ln -s /opt/yt/bin/yt-dlp /usr/local/bin/yt-dlp && \
     ln -s /opt/yt/bin/instaloader /usr/local/bin/instaloader
 
